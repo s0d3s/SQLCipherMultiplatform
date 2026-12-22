@@ -29,16 +29,16 @@ From project root:
 
 Optionally pin/update to a specific SQLCipher ref/tag in one run:
 
-- `./gradlew updateSqlcipherAmalgamation -Psqlcipher.ref=v4.13.0`
+- `./gradlew updateSqlcipherAmalgamation -Psqlcipher.ref=v4.22.0`
 
 ### Via scripts directly
 
 - Linux/macOS/Git Bash:
   - `bash scripts/update-sqlcipher-amalgamation.sh`
-  - optional ref: `bash scripts/update-sqlcipher-amalgamation.sh v4.13.0`
+  - optional ref: `bash scripts/update-sqlcipher-amalgamation.sh v4.22.0`
 - Windows (Developer PowerShell with `nmake` available):
   - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/update-sqlcipher-amalgamation.ps1`
-  - optional ref: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/update-sqlcipher-amalgamation.ps1 -Ref v4.13.0`
+  - optional ref: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/update-sqlcipher-amalgamation.ps1 -Ref v4.22.0`
 
 ## Output metadata
 
@@ -54,4 +54,4 @@ After amalgamation is present:
 
 - `./gradlew :native-bridge:buildNative`
 
-> Note: current build focus is Windows x64 first. Linux/macOS build tuning is planned next.
+Run `./gradlew verifyNativeArtifactsGuardrails` on each target host before release.

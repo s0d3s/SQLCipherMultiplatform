@@ -1,9 +1,11 @@
 /.gradle/
+/samples/java-consumer/.gradle/
 /build/
 **/build/
 /.idea/
 *.iml
 *.db
+*.sqlcipher-lock
 *.log
 gradle-*.zip
 gradle-*/

@@ -2,6 +2,7 @@ package io.github.s0d3s.sqlcipher_multiplatform_jdbc
 
 import java.nio.file.Files
 import java.sql.Connection
+import java.sql.BatchUpdateException
 import java.sql.DriverManager
 import java.sql.SQLException
 import java.util.Properties
@@ -13,14 +14,152 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty
+import org.junit.jupiter.api.io.TempDir
 
 @EnabledIfSystemProperty(named = "sqlcipher.integration.enabled", matches = "true")
 class SqlCipherIntegrationTest {
+    @TempDir
+    lateinit var temp: java.nio.file.Path
+
+    @Test
+    fun invalidKeysAndMissingFilesFailBeforeCreation() {
+        val path = temp.resolve("missing.db")
+        for (value in listOf(null, "", byteArrayOf(), byteArrayOf(-1), "x'${"A".repeat(64)}'")) {
+            val props = Properties().apply {
+                put("create", true)
+                if (value is String) put("key", value)
+                if (value is ByteArray) put("keyBytes", value)
+            }
+            assertFailsWith<SQLException> { DriverManager.getConnection("jdbc:sqlcipher:$path", props) }
+            assertTrue(Files.notExists(path))
+        }
+        assertFailsWith<SQLException> { openConnectionWithKeyBytes(path.toString(), byteArrayOf(65)) }
+        assertTrue(Files.notExists(path))
+    }
+
+    @Test
+    fun writesAndReturnedRowsAgreeAfterReopen() {
+        val file = temp.resolve("write.db").toString()
+        openConnection(file).use { db ->
+            db.createStatement().use { st ->
+                st.execute("CREATE TABLE t(x)")
+                assertEquals(false, st.execute("WITH src(v) AS (VALUES(1)) INSERT INTO t SELECT v FROM src"))
+                assertEquals(1, st.updateCount)
+                assertFailsWith<SQLException> { st.executeUpdate("INSERT INTO t VALUES(2) RETURNING x") }
+                assertFailsWith<SQLException> { st.execute("INSERT INTO t VALUES(9); SELECT 1") }
+                assertFailsWith<SQLException> { st.execute("/* reserved */ PRAGMA main.rekey = 'other'") }
+                st.execute("PRAGMA user_version=12")
+                st.executeQuery("PRAGMA user_version").use { assertTrue(it.next()); assertEquals(12, it.getInt(1)) }
+            }
+            db.prepareStatement("INSERT INTO t VALUES(?) RETURNING x").use {
+                it.setInt(1, 2)
+                assertTrue(it.execute())
+                it.resultSet.use { r -> assertTrue(r.next()); assertEquals(2, r.getInt(1)) }
+            }
+        }
+        openConnectionWithKeyBytes(file, "integration-secret".encodeToByteArray()).use {
+            assertEquals(2, queryCount(it, "t"))
+        }
+    }
+
+    @Test
+    fun resultsHaveOwnersAndDoNotRestart() {
+        val db = openConnection(temp.resolve("cursor.db").toString())
+        val st = db.createStatement()
+        val result = st.executeQuery("/* comment */ VALUES(1)")
+        assertTrue(st.resultSet === result)
+        assertFailsWith<SQLException> { result.getLong(1) }
+        assertTrue(result.next())
+        repeat(2) { assertTrue(!result.next()) }
+        val empty = st.executeQuery("SELECT 1 WHERE 0")
+        assertTrue(result.isClosed)
+        assertTrue(!empty.next())
+        st.close()
+        assertTrue(empty.isClosed)
+        val ps = db.prepareStatement("SELECT 1")
+        val remaining = ps.executeQuery()
+        db.close()
+        assertTrue(ps.isClosed && remaining.isClosed)
+    }
+
+    @Test
+    fun numericFailuresAreNotNullAndUnicodeUsesSQLiteEncoding() {
+        val emoji = "\uD83D\uDE00"
+        openConnection(temp.resolve("$emoji.db").toString()).use { db ->
+            db.prepareStatement("SELECT hex(?), length(?), ? AS \"$emoji\", 3.5, 2147483648, NULL, x''").use { st ->
+                st.setString(1, emoji)
+                st.setString(2, emoji)
+                st.setString(3, "$emoji\u0000end")
+                st.executeQuery().use {
+                    assertTrue(it.next())
+                    assertEquals("F09F9880", it.getString(1))
+                    assertEquals(1, it.getInt(2))
+                    assertEquals("$emoji\u0000end", it.getString(emoji))
+                    for (i in 4..5) {
+                        assertFailsWith<SQLException> { it.getInt(i) }
+                        assertTrue(!it.wasNull())
+                    }
+                    assertEquals(0, it.getInt(6))
+                    assertTrue(it.wasNull())
+                    assertContentEquals(byteArrayOf(), it.getBytes(7))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun batchesSnapshotBuffersAndReportPartialSuccess() {
+        openConnection(temp.resolve("buffers.db").toString()).use { db ->
+            db.createStatement().use { it.execute("CREATE TABLE t(x BLOB UNIQUE)") }
+            db.prepareStatement("INSERT INTO t VALUES(?)").use { ps ->
+                val bytes = byteArrayOf(1)
+                ps.setBytes(1, bytes)
+                ps.addBatch()
+                bytes[0] = 2
+                ps.setBytes(1, bytes)
+                repeat(2) { ps.addBatch() }
+                val error = assertFailsWith<BatchUpdateException> { ps.executeBatch() }
+                assertContentEquals(intArrayOf(1, 1), error.updateCounts)
+                assertTrue(ps.executeBatch().isEmpty())
+            }
+            assertEquals(2, queryCount(db, "t"))
+        }
+    }
+
+    @Test
+    fun idleManualTransactionDoesNotBlockAnotherWriter() {
+        val file = temp.resolve("writers.db").toString()
+        openConnection(file).use { first ->
+            first.createStatement().use { it.execute("CREATE TABLE t(x)") }
+            openConnectionWithKeyBytes(file, "integration-secret".encodeToByteArray()).use { second ->
+                first.autoCommit = false
+                for (commit in listOf(true, false)) {
+                    first.createStatement().use { it.execute("INSERT INTO t VALUES(1)") }
+                    if (commit) first.commit() else first.rollback()
+                    second.createStatement().use { assertEquals(1, it.executeUpdate("INSERT INTO t VALUES(2)")) }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun uncommittedWriterBlocksRotationAndRollsBackOnClose() {
+        val file = temp.resolve("rollback.db").toString()
+        val original = "integration-secret".encodeToByteArray()
+        val next = "rotated".encodeToByteArray()
+        openConnection(file).use { connection ->
+            connection.createStatement().use { it.execute("CREATE TABLE t(x)") }
+            connection.autoCommit = false
+            connection.createStatement().use { it.execute("INSERT INTO t VALUES(1)") }
+            assertFailsWith<SQLException> { SqlCipherDriver.rekey(file, original, next) }
+        }
+        SqlCipherDriver.rekey(file, original, next)
+        openConnectionWithKeyBytes(file, next).use { assertEquals(0, queryCount(it, "t")) }
+    }
 
     @Test
     fun preparedStatement_batch_double_blob_shouldWork() {
-        val dir = Files.createTempDirectory("sqlcipher-it-")
-        val dbPath = dir.resolve("batch-test.db").toAbsolutePath().toString()
+        val dbPath = temp.resolve("batch-test.db").toString()
 
         openConnection(dbPath).use { connection ->
             connection.createStatement().use { st ->
@@ -65,8 +204,7 @@ class SqlCipherIntegrationTest {
 
     @Test
     fun transaction_commit_rollback_shouldRespectAutoCommitMode() {
-        val dir = Files.createTempDirectory("sqlcipher-it-")
-        val dbPath = dir.resolve("tx-test.db").toAbsolutePath().toString()
+        val dbPath = temp.resolve("tx-test.db").toString()
 
         openConnection(dbPath).use { connection ->
             connection.createStatement().use { st ->
@@ -104,8 +242,7 @@ class SqlCipherIntegrationTest {
 
     @Test
     fun transaction_savepoints_shouldWork_whenAutoCommitDisabled() {
-        val dir = Files.createTempDirectory("sqlcipher-it-")
-        val dbPath = dir.resolve("savepoint-test.db").toAbsolutePath().toString()
+        val dbPath = temp.resolve("savepoint-test.db").toString()
 
         openConnection(dbPath).use { connection ->
             connection.createStatement().use { st ->
@@ -136,8 +273,7 @@ class SqlCipherIntegrationTest {
 
     @Test
     fun resultSet_metadata_and_null_semantics_shouldWork() {
-        val dir = Files.createTempDirectory("sqlcipher-it-")
-        val dbPath = dir.resolve("meta-null-test.db").toAbsolutePath().toString()
+        val dbPath = temp.resolve("meta-null-test.db").toString()
 
         openConnection(dbPath).use { connection ->
             connection.createStatement().use { st ->
@@ -167,8 +303,7 @@ class SqlCipherIntegrationTest {
 
     @Test
     fun resultSet_blob_and_object_type_mapping_shouldWork() {
-        val dir = Files.createTempDirectory("sqlcipher-it-")
-        val dbPath = dir.resolve("blob-object-test.db").toAbsolutePath().toString()
+        val dbPath = temp.resolve("blob-object-test.db").toString()
 
         openConnection(dbPath).use { connection ->
             connection.createStatement().use { st ->
@@ -204,31 +339,26 @@ class SqlCipherIntegrationTest {
 
     @Test
     fun keyBytes_and_rekey_flow_shouldWork() {
-        val dir = Files.createTempDirectory("sqlcipher-it-")
-        val dbPath = dir.resolve("rekey-test.db").toAbsolutePath().toString()
+        val dbPath = temp.resolve("rekey-test.db").toString()
 
         val oldKey = "phase2-old-secret".encodeToByteArray()
         val newKey = "phase2-new-secret".encodeToByteArray()
 
-        openConnectionWithKeyBytes(dbPath, oldKey).use { connection ->
+        openConnectionWithKeyBytes(dbPath, oldKey, create = true).use { connection ->
             connection.createStatement().use { st ->
                 st.execute("CREATE TABLE IF NOT EXISTS secure_data(id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
                 st.execute("INSERT INTO secure_data(value) VALUES ('row-1')")
             }
 
-            (connection as SqlCipherSecurityOperations).rekey(newKey)
+            assertFailsWith<SQLException> { SqlCipherDriver.rekey(dbPath, oldKey, newKey) }
         }
 
-        assertFailsWith<Exception> {
-            openConnectionWithKeyBytes(dbPath, "wrong-old-secret".encodeToByteArray()).use { connection ->
-                connection.createStatement().use { st ->
-                    st.executeQuery("SELECT COUNT(*) FROM secure_data").use { rs ->
-                        rs.next()
-                        rs.getInt(1)
-                    }
-                }
-            }
-        }
+        val before = Files.readAllBytes(java.nio.file.Path.of(dbPath))
+        assertFailsWith<SQLException> { SqlCipherDriver.rekey(dbPath, "wrong".encodeToByteArray(), newKey) }
+        assertContentEquals(before, Files.readAllBytes(java.nio.file.Path.of(dbPath)))
+        assertFailsWith<SQLException> { SqlCipherDriver.rekey(dbPath, oldKey, byteArrayOf()) }
+        SqlCipherDriver.rekey(dbPath, oldKey, newKey)
+        assertFailsWith<SQLException> { openConnectionWithKeyBytes(dbPath, oldKey) }
 
         openConnectionWithKeyBytes(dbPath, newKey).use { connection ->
             connection.createStatement().use { st ->
@@ -242,13 +372,12 @@ class SqlCipherIntegrationTest {
 
     @Test
     fun keyBytes_property_shouldBeZeroized_afterConnect() {
-        val dir = Files.createTempDirectory("sqlcipher-it-")
-        val dbPath = dir.resolve("key-bytes-zeroize.db").toAbsolutePath().toString()
+        val dbPath = temp.resolve("key-bytes-zeroize.db").toString()
 
         val keyBytes = "phase2-zeroize-secret".encodeToByteArray()
         val props = Properties().apply {
             put(SqlCipherJdbcProperties.KEY_BYTES, keyBytes)
-            setProperty(SqlCipherJdbcProperties.KEY, "legacy-string-key")
+            put(SqlCipherJdbcProperties.CREATE, true)
         }
 
         DriverManager.getConnection("jdbc:sqlcipher:$dbPath", props).use { connection ->
@@ -259,19 +388,18 @@ class SqlCipherIntegrationTest {
 
         assertTrue(keyBytes.all { it == 0.toByte() })
         assertEquals(null, props[SqlCipherJdbcProperties.KEY_BYTES])
-        assertEquals("", props.getProperty(SqlCipherJdbcProperties.KEY))
+        assertFailsWith<SQLException> { DriverManager.getConnection("jdbc:sqlcipher:${temp.resolve("reused.db")}", props) }
     }
 
     @Test
     fun keyBytes_property_shouldNotBeScrubbed_whenDisabled() {
-        val dir = Files.createTempDirectory("sqlcipher-it-")
-        val dbPath = dir.resolve("key-bytes-no-scrub.db").toAbsolutePath().toString()
+        val dbPath = temp.resolve("key-bytes-no-scrub.db").toString()
 
         val keyBytes = "phase3-no-scrub-secret".encodeToByteArray()
         val keyBytesOriginal = keyBytes.copyOf()
         val props = Properties().apply {
             put(SqlCipherJdbcProperties.KEY_BYTES, keyBytes)
-            setProperty(SqlCipherJdbcProperties.KEY, "legacy-string-key")
+            put(SqlCipherJdbcProperties.CREATE, true)
             put(SqlCipherJdbcProperties.SCRUB_KEY_MATERIAL_AFTER_CONNECT, false)
         }
 
@@ -283,39 +411,30 @@ class SqlCipherIntegrationTest {
 
         assertContentEquals(keyBytesOriginal, keyBytes)
         assertContentEquals(keyBytesOriginal, props[SqlCipherJdbcProperties.KEY_BYTES] as ByteArray)
-        assertEquals("legacy-string-key", props.getProperty(SqlCipherJdbcProperties.KEY))
     }
 
     @Test
-    fun security_pragma_overrides_shouldApply_whenProvidedInProperties() {
-        val dir = Files.createTempDirectory("sqlcipher-it-")
-        val dbPath = dir.resolve("pragma-overrides.db").toAbsolutePath().toString()
+    fun legacyProfilesAndAmbiguousKeysAreRejected() {
+        val dbPath = temp.resolve("pragma-overrides.db").toString()
 
         val props = Properties().apply {
             setProperty(SqlCipherJdbcProperties.KEY, "pragma-secret")
-            setProperty(SqlCipherJdbcProperties.CIPHER_COMPATIBILITY, "4")
-            setProperty(SqlCipherJdbcProperties.CIPHER_PAGE_SIZE, "4096")
-            setProperty(SqlCipherJdbcProperties.KDF_ITER, "64000")
-            setProperty(SqlCipherJdbcProperties.CIPHER_HMAC_ALGORITHM, "HMAC_SHA256")
-            setProperty(SqlCipherJdbcProperties.CIPHER_KDF_ALGORITHM, "PBKDF2_HMAC_SHA256")
+            put("create", true)
+            setProperty("sqlcipher.pragma.cipherCompatibility", "3")
         }
-
-        DriverManager.getConnection("jdbc:sqlcipher:$dbPath", props).use { connection ->
-            connection.createStatement().use { st ->
-                st.executeQuery("PRAGMA kdf_iter").use { rs ->
-                    rs.next()
-                    assertEquals(64000, rs.getInt(1))
-                }
-            }
-        }
+        assertFailsWith<SQLException> { DriverManager.getConnection("jdbc:sqlcipher:$dbPath", props) }
+        props.remove("sqlcipher.pragma.cipherCompatibility")
+        props.setProperty("key", "ambiguous")
+        props.put("keyBytes", byteArrayOf(65))
+        assertFailsWith<SQLException> { DriverManager.getConnection("jdbc:sqlcipher:$dbPath", props) }
+        assertTrue(Files.notExists(java.nio.file.Path.of(dbPath)))
     }
 
     @Test
     fun wrong_key_failure_shouldNotLeak_key_material_and_shouldHave_sqlstate() {
-        val dir = Files.createTempDirectory("sqlcipher-it-")
-        val dbPath = dir.resolve("no-key-leak.db").toAbsolutePath().toString()
+        val dbPath = temp.resolve("no-key-leak.db").toString()
 
-        openConnectionWithKeyBytes(dbPath, "real-secret-value".encodeToByteArray()).use { connection ->
+        openConnectionWithKeyBytes(dbPath, "real-secret-value".encodeToByteArray(), create = true).use { connection ->
             connection.createStatement().use { st ->
                 st.execute("CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
                 st.execute("INSERT INTO t(value) VALUES ('ok')")
@@ -324,13 +443,7 @@ class SqlCipherIntegrationTest {
 
         val wrongKey = "very-secret-user-input"
         val ex = assertFailsWith<SQLException> {
-            openConnectionWithKeyBytes(dbPath, wrongKey.encodeToByteArray()).use { connection ->
-                connection.createStatement().use { st ->
-                    st.executeQuery("SELECT COUNT(*) FROM t").use { rs ->
-                        rs.next()
-                    }
-                }
-            }
+            openConnectionWithKeyBytes(dbPath, wrongKey.encodeToByteArray())
         }
 
         assertNull(ex.message?.takeIf { it.contains(wrongKey) })
@@ -340,6 +453,7 @@ class SqlCipherIntegrationTest {
     private fun openConnection(dbPath: String): Connection {
         val props = Properties().apply {
             setProperty("key", "integration-secret")
+            put("create", true)
         }
 
         return DriverManager.getConnection("jdbc:sqlcipher:$dbPath", props)
@@ -354,10 +468,11 @@ class SqlCipherIntegrationTest {
         }
     }
 
-    private fun openConnectionWithKeyBytes(dbPath: String, key: ByteArray): Connection {
+    private fun openConnectionWithKeyBytes(dbPath: String, key: ByteArray, create: Boolean = false): Connection {
         val keyCopy = key.copyOf()
         val props = Properties().apply {
             put(SqlCipherJdbcProperties.KEY_BYTES, keyCopy)
+            put(SqlCipherJdbcProperties.CREATE, create)
         }
 
         return DriverManager.getConnection("jdbc:sqlcipher:$dbPath", props)

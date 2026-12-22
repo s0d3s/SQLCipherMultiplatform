@@ -1,5 +1,4 @@
 import org.gradle.api.tasks.testing.Test
-import com.vanniktech.maven.publish.DeploymentValidation
 
 plugins {
     kotlin("multiplatform")
@@ -142,7 +141,11 @@ kotlin {
     }
 
     sourceSets {
-        val commonMain by getting
+        val commonMain by getting {
+            dependencies {
+                api("androidx.sqlite:sqlite:2.7.1")
+            }
+        }
         val commonTest by getting {
             dependencies {
                 implementation(kotlin("test"))
@@ -150,6 +153,7 @@ kotlin {
         }
 
         val jvmMain by getting {
+            kotlin.srcDir("src/androidJvmMain/kotlin")
             dependencies {
                 if (useLocalJdbcPlatforms) {
                     implementation(project(":sqlcipher-multiplatform-jdbc-core"))
@@ -172,9 +176,10 @@ kotlin {
         }
 
         val androidMain by getting {
+            kotlin.srcDir("src/androidJvmMain/kotlin")
+            kotlin.srcDir(rootProject.file("shared/src/main/kotlin"))
             dependencies {
-                implementation("net.zetetic:android-database-sqlcipher:4.5.4")
-                implementation("androidx.sqlite:sqlite:2.2.0")
+                implementation("net.zetetic:sqlcipher-android:4.22.0")
             }
         }
     }
@@ -203,59 +208,21 @@ tasks.matching { it.name == "compileKotlinJvm" || it.name == "jvmProcessResource
     dependsOn("verifySingleLocalJdbcArtifact")
 }
 
-tasks.matching { it.name.startsWith("publish", ignoreCase = true) }.configureEach {
+tasks.matching { it.name.startsWith("publish", ignoreCase = true) && !it.name.endsWith("ToMavenLocal") }.configureEach {
     dependsOn("verifyPublishedNativeArtifacts")
 }
 
 mavenPublishing {
-    publishToMavenCentral(automaticRelease = true, validateDeployment = DeploymentValidation.PUBLISHED)
-    signAllPublications()
-
     coordinates(
         project.group.toString(),
         "sqlcipher-multiplatform",
         project.version.toString()
     )
-
-    pom {
-        name.set(providers.gradleProperty("POM_NAME").orElse(rootProject.name))
-        description.set(
-            providers.gradleProperty("POM_DESCRIPTION")
-                .orElse("SQLCipherMultiplatform Kotlin/JVM + KMP libraries")
-        )
-        url.set(
-            providers.gradleProperty("POM_URL")
-                .orElse("https://github.com/s0d3s/SQLCipherMultiplatform")
-        )
-
-        licenses {
-            license {
-                name.set(providers.gradleProperty("POM_LICENSE_NAME").orElse("MIT"))
-                url.set(providers.gradleProperty("POM_LICENSE_URL").orElse("https://opensource.org/licenses/MIT"))
-            }
-        }
-
-        developers {
-            developer {
-                id.set(providers.gradleProperty("POM_DEVELOPER_ID").orElse("s0d3s"))
-                name.set(providers.gradleProperty("POM_DEVELOPER_NAME").orElse("Sergio"))
-                email.set(providers.gradleProperty("POM_DEVELOPER_EMAIL").orElse(""))
-            }
-        }
-
-        scm {
-            val scmUrl = providers.gradleProperty("POM_SCM_URL")
-                .orElse("https://github.com/s0d3s/SQLCipherMultiplatform")
-            url.set(scmUrl)
-            connection.set(scmUrl.map { "scm:git:$it.git" })
-            developerConnection.set("scm:git:ssh://git@github.com:s0d3s/SQLCipherMultiplatform.git")
-        }
-    }
 }
 
 android {
     namespace = "io.github.s0d3s.sqlcipher.multiplatform.api"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         minSdk = 24

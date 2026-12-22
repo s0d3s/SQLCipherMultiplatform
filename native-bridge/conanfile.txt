@@ -1,11 +1,11 @@
 [requires]
-openssl/3.4.4
-zlib/1.3.1
+openssl/3.5.10
+zlib/1.4
 
 [options]
 openssl/*:shared=True
-openssl/*:with_zlib=True
-zlib/*:shared=True
+openssl/*:no_zlib=False
+zlib/*:shared=False
 
 [generators]
 CMakeDeps

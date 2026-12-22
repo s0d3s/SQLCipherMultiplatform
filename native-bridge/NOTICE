@@ -1,0 +1,10 @@
+SQLCipherMultiplatform
+
+Includes SQLCipher by Zetetic LLC (see LICENSE-SQLCipher.md), incorporating
+SQLite (public domain). See AMALGAMATION_INFO.txt for the source revision.
+
+Includes OpenSSL libcrypto, Copyright The OpenSSL Project Authors.
+Distributed under the Apache License, Version 2.0 (see LICENSE).
+https://openssl-library.org/
+
+OpenSSL is built with static zlib (see LICENSE-zlib.txt).

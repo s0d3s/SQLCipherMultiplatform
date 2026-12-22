@@ -31,6 +31,7 @@ Write-Host "[sqlcipher] generating amalgamation from $upstream"
 Push-Location $upstream
 try {
     & nmake /f Makefile.msc sqlite3.c
+    if ($LASTEXITCODE -ne 0) { throw "SQLCipher amalgamation generation failed" }
 } finally {
     Pop-Location
 }

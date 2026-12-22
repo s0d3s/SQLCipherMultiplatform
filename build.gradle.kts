@@ -5,12 +5,15 @@ import com.vanniktech.maven.publish.DeploymentValidation
 import java.io.File
 import java.util.Properties
 import java.util.zip.ZipFile
+import org.gradle.api.publish.maven.tasks.GenerateMavenPom
+import javax.xml.parsers.DocumentBuilderFactory
+import java.security.MessageDigest
 
 plugins {
     kotlin("multiplatform") version "2.3.20" apply false
     kotlin("jvm") version "2.3.20" apply false
     id("com.android.library") version "8.13.2" apply false
-    id("app.cash.sqldelight") version "2.0.2" apply false
+    id("com.google.devtools.ksp") version "2.3.16" apply false
 
     id("com.vanniktech.maven.publish") version "0.36.0" apply false
     base
@@ -60,6 +63,25 @@ fun envValue(name: String): String? =
         ?: dotenv[name]?.takeIf { it.isNotBlank() }
 
 subprojects {
+    pluginManager.withPlugin("com.vanniktech.maven.publish") {
+        val localOnly = gradle.startParameter.taskNames.all {
+            it.endsWith("ToMavenLocal") || it.substringAfterLast(':') == "stageHostArtifacts"
+        }
+        extensions.configure<com.vanniktech.maven.publish.MavenPublishBaseExtension> {
+            publishToMavenCentral(automaticRelease = true, validateDeployment = DeploymentValidation.PUBLISHED)
+            if (!localOnly) signAllPublications()
+        }
+    }
+    tasks.withType<GenerateMavenPom>().configureEach {
+        doLast {
+            val pom = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(destination)
+            val licenses = pom.getElementsByTagName("license")
+            check(licenses.length == 1 && licenses.item(0).textContent.contains("Apache License, Version 2.0") &&
+                licenses.item(0).textContent.contains("https://www.apache.org/licenses/LICENSE-2.0.txt")) {
+                "Incorrect license metadata in $destination"
+            }
+        }
+    }
     pluginManager.withPlugin("java-library") {
         extensions.configure<JavaPluginExtension>("java") {
             sourceCompatibility = JavaVersion.VERSION_17
@@ -135,10 +157,21 @@ tasks.register<Exec>("updateSqlcipherAmalgamation") {
 
 tasks.register("verifySamples") {
     group = "verification"
-    description = "Runs all executable sample verifications (JDBC, KMP basic, KMP SQLDelight)"
+    description = "Runs encrypted KMP, Room and SQLDelight sample verifications"
     dependsOn(
         ":samples:kmp-basic-app:verifySample",
+        ":samples:kmp-room-app:verifySample",
         ":samples:kmp-sqldelight-app:verifySample"
+    )
+}
+
+tasks.register("stageHostArtifacts") {
+    group = "verification"
+    val host = checkNotNull(detectHostNativeTargetId())
+    dependsOn(
+        ":sqlcipher-multiplatform-jdbc-core:publishToMavenLocal",
+        ":native-artifacts:sqlcipher-multiplatform-jdbc-$host:publishToMavenLocal",
+        ":sqlcipher-multiplatform:publishToMavenLocal"
     )
 }
 
@@ -227,44 +260,22 @@ val nativePlatformSpecs = listOf(
 )
 
 nativePlatformSpecs.forEach { spec ->
+    project(":sqlcipher-multiplatform-jdbc-core") {
+        tasks.register<Test>(spec.integrationTestTask) {
+            group = "verification"
+            description = "Runs JDBC integration tests using the packaged ${spec.targetId} runtime."
+            val tests = project.extensions.getByType<SourceSetContainer>()["test"]
+            testClassesDirs = tests.output.classesDirs
+            classpath = tests.runtimeClasspath + files(project(spec.modulePath).tasks.named("jar"))
+            systemProperty("sqlcipher.integration.enabled", "true")
+            filter { includeTestsMatching("*SqlCipherIntegrationTest") }
+        }
+    }
     project(spec.modulePath) {
         // ---- Maven Publishing ----
         pluginManager.withPlugin("com.vanniktech.maven.publish") {
             extensions.configure<com.vanniktech.maven.publish.MavenPublishBaseExtension> {
-                publishToMavenCentral(automaticRelease = true, validateDeployment = DeploymentValidation.PUBLISHED)
-                signAllPublications()
                 coordinates(project.group.toString(), spec.moduleName, project.version.toString())
-                pom {
-                    name.set(providers.gradleProperty("POM_NAME").orElse(rootProject.name))
-                    description.set(
-                        providers.gradleProperty("POM_DESCRIPTION")
-                            .orElse("SQLCipherMultiplatform Kotlin/JVM + KMP libraries")
-                    )
-                    url.set(
-                        providers.gradleProperty("POM_URL")
-                            .orElse("https://github.com/s0d3s/SQLCipherMultiplatform")
-                    )
-                    licenses {
-                        license {
-                            name.set(providers.gradleProperty("POM_LICENSE_NAME").orElse("MIT"))
-                            url.set(providers.gradleProperty("POM_LICENSE_URL").orElse("https://opensource.org/licenses/MIT"))
-                        }
-                    }
-                    developers {
-                        developer {
-                            id.set(providers.gradleProperty("POM_DEVELOPER_ID").orElse("s0d3s"))
-                            name.set(providers.gradleProperty("POM_DEVELOPER_NAME").orElse("Sergio"))
-                            email.set(providers.gradleProperty("POM_DEVELOPER_EMAIL").orElse(""))
-                        }
-                    }
-                    scm {
-                        val scmUrl = providers.gradleProperty("POM_SCM_URL")
-                            .orElse("https://github.com/s0d3s/SQLCipherMultiplatform")
-                        url.set(scmUrl)
-                        connection.set(scmUrl.map { "scm:git:$it.git" })
-                        developerConnection.set("scm:git:ssh://git@github.com:s0d3s/SQLCipherMultiplatform.git")
-                    }
-                }
             }
         }
 
@@ -341,13 +352,21 @@ nativePlatformSpecs.forEach { spec ->
                 }
 
                 val expectedJni = expectedGeneratedJni.get()
+                if (expectedJni.isFile) {
+                    val dir = expectedJni.parentFile
+                    val files = (manifestDependenciesFor(spec) + spec.expectedJniLib).sorted()
+                    dir.resolve("SHA256SUMS").writeText(files.joinToString("\n", postfix = "\n") { name ->
+                        val hash = MessageDigest.getInstance("SHA-256").digest(dir.resolve(name).readBytes())
+                        "${hash.joinToString("") { "%02x".format(it) }}  $name"
+                    })
+                }
                 logger.lifecycle("[prepareNativeResources:${spec.targetId}] expected JNI resource path: ${expectedJni.absolutePath}")
                 logger.lifecycle("[prepareNativeResources:${spec.targetId}] expected JNI resource exists: ${expectedJni.exists()}")
             }
         }
 
         pluginManager.withPlugin("java-library") {
-            val jdbcJarTask = project(":sqlcipher-multiplatform-jdbc-core").tasks.named<Jar>("jar")
+            dependencies.add("api", project(":sqlcipher-multiplatform-jdbc-core"))
 
             tasks.named<ProcessResources>("processResources") {
                 dependsOn(prepareNativeResources)
@@ -355,8 +374,20 @@ nativePlatformSpecs.forEach { spec ->
             }
 
             tasks.named<Jar>("jar") {
-                dependsOn(jdbcJarTask)
-                from({ zipTree(jdbcJarTask.get().archiveFile.get().asFile) })
+                from(nativeConanDeployDir) {
+                    include("full_deploy/host/openssl/**/licenses/LICENSE.txt", "full_deploy/host/zlib/**/licenses/LICENSE")
+                    includeEmptyDirs = false
+                    eachFile {
+                        path = if (name == "LICENSE.txt") "META-INF/LICENSE-OpenSSL.txt" else "META-INF/LICENSE-zlib.txt"
+                    }
+                }
+                into("META-INF") {
+                    from(rootProject.file("LICENSE"))
+                    from(rootProject.file("third_party/sqlcipher/upstream/LICENSE.md")) { rename { "LICENSE-SQLCipher.md" } }
+                    from(rootProject.file("third_party/sqlcipher/AMALGAMATION_INFO.txt"))
+                    from(rootProject.file("native-bridge/conanfile.txt"))
+                    from(rootProject.file("native-bridge/NOTICE"))
+                }
             }
 
             // ---- Verify Payload ----
@@ -368,8 +399,7 @@ nativePlatformSpecs.forEach { spec ->
                     val jarFile = tasks.named<Jar>("jar").get().archiveFile.get().asFile
 
                     if (!jarFile.exists()) {
-                        logger.lifecycle("[SKIP] ${spec.targetId}: JAR not found, nothing to verify: ${jarFile.absolutePath}")
-                        return@doLast
+                        error("Missing ${spec.targetId} native JAR: $jarFile")
                     }
 
                     val nativePrefix = "META-INF/sqlcipher/native/"
@@ -377,6 +407,14 @@ nativePlatformSpecs.forEach { spec ->
                         val entryNames = zip.entries().asSequence()
                             .map { it.name }
                             .toList()
+                        check(entryNames.none { it.endsWith(".class") }) { "Core classes duplicated in $jarFile" }
+                        for (file in listOf("LICENSE", "LICENSE-SQLCipher.md", "LICENSE-OpenSSL.txt", "LICENSE-zlib.txt",
+                            "NOTICE", "AMALGAMATION_INFO.txt", "conanfile.txt")) {
+                            check("META-INF/$file" in entryNames) { "Missing $file in $jarFile" }
+                        }
+                        for (dependency in manifestDependenciesFor(spec) + "SHA256SUMS") {
+                            check("$nativePrefix${spec.targetId}/$dependency" in entryNames) { "Missing $dependency in $jarFile" }
+                        }
 
                         val topLevel = entryNames
                             .mapNotNull { entry ->
@@ -430,7 +468,7 @@ nativePlatformSpecs.forEach { spec ->
         tasks.register("verifyNativeArtifactGuardrails") {
             group = "verification"
             description = "Verifies native payload packaging and runs shared JDBC integration tests for ${spec.targetId}."
-            dependsOn("verifyNativePayload", integrationTaskPath)
+            dependsOn("verifyNativePayload", integrationTaskPath, ":sqlcipher-multiplatform:jvmTest")
             doLast {
                 logger.lifecycle("[PASS] Native artifact guardrails completed for ${spec.targetId}")
             }

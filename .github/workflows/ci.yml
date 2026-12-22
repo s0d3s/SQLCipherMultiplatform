@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   push:
     branches:
       - "**"
@@ -9,6 +10,60 @@ on:
   pull_request:
 
 jobs:
+  android-and-consumers:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { api: 24, target: default, pages: 4096 }
+          # The Google APIs image can kill instrumentation under memory pressure during boot.
+          - { api: 36, target: google_apis_ps16k, pages: 16384, ram: 4096M }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v3
+      - name: Prepare native build and emulator
+        run: |
+          chmod +x ./gradlew
+          python3 -m venv "$RUNNER_TEMP/native"
+          "$RUNNER_TEMP/native/bin/pip" install conan
+          "$RUNNER_TEMP/native/bin/conan" profile detect
+          echo "$RUNNER_TEMP/native/bin" >> "$GITHUB_PATH"
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Stage host artifacts and test Java and KMP consumers
+        run: |
+          ./gradlew stageHostArtifacts -Dmaven.repo.local="$RUNNER_TEMP/stage" -PreleaseVersion=0.0.0-smoke -Pnative.buildType=Release
+          ./gradlew -p samples/java-consumer run -Dmaven.repo.local="$RUNNER_TEMP/stage" -PreleaseVersion=0.0.0-smoke -Ptarget=linux-x64
+          ./gradlew verifySamples -PstagedConsumer -Psqlcipher.useLocal=false -Psqlcipher.version=0.0.0-smoke -Dmaven.repo.local="$RUNNER_TEMP/stage"
+          ./gradlew :samples:kmp-sqldelight-app:assembleDebugAndroidTest :samples:kmp-room-app:assembleDebugAndroidTest -PstagedConsumer -Psqlcipher.useLocal=false -Psqlcipher.version=0.0.0-smoke -Dmaven.repo.local="$RUNNER_TEMP/stage"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 samples/kmp-sqldelight-app/build/outputs/apk/androidTest/debug/*.apk
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 samples/kmp-room-app/build/outputs/apk/androidTest/debug/*.apk
+      - name: Exercise encrypted Room and exchange SQLDelight fixtures
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: ${{ matrix.target }}
+          arch: x86_64
+          ram-size: ${{ matrix.ram }}
+          script: bash scripts/verify-android-samples.sh ${{ matrix.pages }}
+      - name: Upload Android failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-diagnostics-api-${{ matrix.api }}-${{ matrix.pages }}
+          path: ${{ runner.temp }}/android-diagnostics/*.log
+          if-no-files-found: ignore
+      - name: Verify Android fixture from JVM
+        run: ./gradlew :samples:kmp-sqldelight-app:verifySample -PandroidFixture="$RUNNER_TEMP/android.db" -PstagedConsumer -Psqlcipher.useLocal=false -Psqlcipher.version=0.0.0-smoke -Dmaven.repo.local="$RUNNER_TEMP/stage"
+
   windows-build-and-verify:
     name: Build & verify (windows-latest)
     uses: ./.github/workflows/_windows-native-build.yml

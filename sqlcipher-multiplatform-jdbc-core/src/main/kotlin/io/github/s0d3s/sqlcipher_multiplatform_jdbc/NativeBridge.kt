@@ -90,13 +90,15 @@ internal object NativeBridge {
         }
     }
 
-    @JvmStatic external fun open(path: String): Long
-    @JvmStatic external fun key(handle: Long, key: String): Int
+    @JvmStatic external fun openUtf8(path: ByteArray): Long
     @JvmStatic external fun keyBytes(handle: Long, key: ByteArray): Int
     @JvmStatic external fun rekeyBytes(handle: Long, key: ByteArray): Int
     @JvmStatic external fun close(handle: Long): Int
     @JvmStatic external fun exec(handle: Long, sql: String): Int
     @JvmStatic external fun prepare(handle: Long, sql: String): Long
+    @JvmStatic external fun parameterCount(statementHandle: Long): Int
+    @JvmStatic external fun autoCommit(handle: Long): Boolean
+    @JvmStatic external fun totalChanges(handle: Long): Long
     @JvmStatic external fun bindNull(statementHandle: Long, parameterIndex: Int): Int
     @JvmStatic external fun bindInt(statementHandle: Long, parameterIndex: Int, value: Int): Int
     @JvmStatic external fun bindLong(statementHandle: Long, parameterIndex: Int, value: Long): Int
@@ -112,6 +114,8 @@ internal object NativeBridge {
     @JvmStatic external fun columnName(statementHandle: Long, columnIndex: Int): String
     @JvmStatic external fun columnDeclType(statementHandle: Long, columnIndex: Int): String?
     @JvmStatic external fun columnType(statementHandle: Long, columnIndex: Int): Int
+    @JvmStatic external fun columnLong(statementHandle: Long, columnIndex: Int): Long
+    @JvmStatic external fun columnDouble(statementHandle: Long, columnIndex: Int): Double
     @JvmStatic external fun columnText(statementHandle: Long, columnIndex: Int): String?
     @JvmStatic external fun columnBlob(statementHandle: Long, columnIndex: Int): ByteArray?
     @JvmStatic external fun finalizeStmt(statementHandle: Long): Int
@@ -182,13 +186,9 @@ internal object NativeBridge {
             ?.filter { it.isNotBlank() }
             ?.distinct()
             .orEmpty()
-            .mapNotNull { dependencyName ->
+            .map { dependencyName ->
                 val dependencyResourcePath = "$resourcePrefix/$dependencyName"
-                if (resourceExists(dependencyResourcePath)) {
-                    extractResource(dependencyResourcePath, outputDir.resolve(dependencyName))
-                } else {
-                    null
-                }
+                extractResource(dependencyResourcePath, outputDir.resolve(dependencyName))
             }
 
         val requestedName = System.mapLibraryName(libBasename)

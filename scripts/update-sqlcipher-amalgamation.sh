@@ -13,7 +13,7 @@ Usage:
 
 Examples:
   bash scripts/update-sqlcipher-amalgamation.sh
-  bash scripts/update-sqlcipher-amalgamation.sh v4.13.0
+  bash scripts/update-sqlcipher-amalgamation.sh v4.22.0
 USAGE
   exit 0
 fi

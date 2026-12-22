@@ -1,155 +1,174 @@
 package io.github.s0d3s.sqlcipher.multiplatform.api
 
 import android.content.Context
+import android.database.Cursor
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteStatement
+import androidx.sqlite.db.SupportSQLiteDatabase
+import io.github.s0d3s.sqlcipher.internal.DatabaseFiles
+import io.github.s0d3s.sqlcipher.internal.databaseIo
+import io.github.s0d3s.sqlcipher.internal.validatePassphrase
+import io.github.s0d3s.sqlcipher.internal.validateSql
+import java.io.Closeable
 import java.io.File
-import net.sqlcipher.database.SQLiteDatabase
+import java.sql.SQLException
+import net.zetetic.database.DatabaseErrorHandler
+import net.zetetic.database.sqlcipher.SQLiteDatabase
+import net.zetetic.database.sqlcipher.driver.SQLCipherConnection
 
-actual object SqlCipherDatabaseFactory {
-    @Volatile
-    private var applicationContext: Context? = null
+internal actual object PlatformDatabase {
+    @Volatile private var application: Context? = null
 
-    actual fun initialize(platformContext: Any?) {
-        val context = platformContext as? Context
-            ?: throw IllegalArgumentException(
-                "Android SqlCipherDatabaseFactory.initialize(...) requires android.content.Context"
-            )
-
-        val appCtx = context.applicationContext
-        applicationContext = appCtx
-        SQLiteDatabase.loadLibs(appCtx)
+    actual fun initialize(context: Any?) {
+        require(context is Context) { "An Android context is required" }
+        System.loadLibrary("sqlcipher")
+        application = context.applicationContext
     }
 
-    actual fun open(path: String, key: ByteArray): SqlCipherDatabase {
-        val context = requireContext()
-        val keyCopy = key.copyOf()
-        val dbFile = resolveDatabaseFile(context, path)
+    private fun file(path: String): File {
+        val context = checkNotNull(application) { "Initialize SQLCipher with the application context first" }
+        require(path.isNotBlank() && path != ":memory:" && '\u0000' !in path && !path.startsWith("file:"))
+        val file = File(path)
+        return (if (file.isAbsolute) file else context.getDatabasePath(path)).canonicalFile
+    }
 
+    actual fun connect(path: String, key: ByteArray, create: Boolean): SqlCipherDatabase = databaseIo {
+        validatePassphrase(key)
+        connectFile(file(path), key, create)
+    }
+
+    private fun connectFile(file: File, key: ByteArray, create: Boolean): AndroidDatabase {
+        val lease = DatabaseFiles.acquire(file, create)
         return try {
-            SQLiteDatabase.loadLibs(context)
-            val database = openWithBestAvailableKeyApi(dbFile, keyCopy)
-            AndroidSqlCipherDatabase(database)
-        } finally {
-            keyCopy.fill(0)
+            openVerified(file, key, create, lease)
+        } catch (failure: Throwable) {
+            lease.close()
+            throw failure
         }
     }
 
-    actual fun open(path: String, key: String): SqlCipherDatabase {
-        val keyBytes = key.encodeToByteArray()
-        return try {
-            open(path, keyBytes)
-        } finally {
-            keyBytes.fill(0)
+    const val hasConnectionPool = true
+
+    fun openSQLite(path: String, key: ByteArray, createIfMissing: Boolean): SQLiteConnection = databaseIo {
+        validatePassphrase(key)
+        val resolved = file(path)
+        val owner = connectFile(resolved, key, createIfMissing && !resolved.exists())
+        val adapter = SQLCipherConnection(owner.database)
+        object : SQLiteConnection by adapter {
+            override fun prepare(sql: String): SQLiteStatement = sqliteCall {
+                // Room generates single CREATE TRIGGER statements with semicolons in the body.
+                validateSql(sql)
+                adapter.prepare(sql)
+            }
+
+            override fun close() = owner.close()
         }
     }
 
-    actual fun rekey(path: String, oldKey: ByteArray, newKey: ByteArray) {
-        val db = open(path, oldKey)
+    private fun openVerified(file: File, key: ByteArray, create: Boolean, lease: Closeable? = null): AndroidDatabase {
+        val bytes = key.copyOf()
         try {
-            db.rekey(newKey)
-        } finally {
-            db.close()
-        }
-    }
-
-    actual fun rekey(path: String, oldKey: String, newKey: String) {
-        val oldKeyBytes = oldKey.encodeToByteArray()
-        val newKeyBytes = newKey.encodeToByteArray()
-        try {
-            rekey(path, oldKeyBytes, newKeyBytes)
-        } finally {
-            oldKeyBytes.fill(0)
-            newKeyBytes.fill(0)
-        }
-    }
-
-    private fun requireContext(): Context {
-        return applicationContext
-            ?: throw IllegalStateException(
-                "SqlCipherDatabaseFactory.initialize(context) must be called before open(...) on Android"
+            val database = SQLiteDatabase.openDatabase(
+                file.path, bytes, null, SQLiteDatabase.OPEN_READWRITE,
+                DatabaseErrorHandler { _, error -> throw error }, null
             )
+            try {
+                database.compileStatement("PRAGMA cipher_version").use { check(!it.simpleQueryForString().isNullOrBlank()) }
+                database.compileStatement("PRAGMA cipher_status").use { check(it.simpleQueryForLong() == 1L) }
+                if (create) database.execSQL("PRAGMA user_version = 0")
+                database.compileStatement("SELECT count(*) FROM sqlite_master").use { it.simpleQueryForLong() }
+                return AndroidDatabase(database, bytes, lease)
+            } catch (failure: Throwable) {
+                database.close()
+                throw failure
+            }
+        } catch (failure: Throwable) {
+            bytes.fill(0)
+            throw failure
+        }
     }
 
-    private fun resolveDatabaseFile(context: Context, path: String): File {
-        val asFile = File(path)
-        if (asFile.isAbsolute) {
-            asFile.parentFile?.mkdirs()
-            return asFile
-        }
-
-        return context.getDatabasePath(path).also { file ->
-            file.parentFile?.mkdirs()
-        }
-    }
-
-    private fun openWithBestAvailableKeyApi(file: File, keyBytes: ByteArray): SQLiteDatabase {
-        val byteArrayOpen = SQLiteDatabase::class.java.methods.firstOrNull { method ->
-            method.name == "openOrCreateDatabase" &&
-                (method.parameterTypes.size == 3 || method.parameterTypes.size == 4) &&
-                method.parameterTypes[0] == File::class.java &&
-                method.parameterTypes[1] == ByteArray::class.java
-        }
-
-        if (byteArrayOpen != null) {
-            return when (byteArrayOpen.parameterTypes.size) {
-                3 -> byteArrayOpen.invoke(null, file, keyBytes, null) as SQLiteDatabase
-                4 -> byteArrayOpen.invoke(null, file, keyBytes, null, null) as SQLiteDatabase
-                else -> error("Unsupported SQLCipher openOrCreateDatabase signature")
+    actual fun rekey(path: String, oldKey: ByteArray, newKey: ByteArray) = databaseIo {
+        validatePassphrase(oldKey)
+        validatePassphrase(newKey)
+        val file = file(path)
+        DatabaseFiles.acquire(file, create = false, exclusive = true).use {
+            val next = newKey.copyOf()
+            try {
+                openVerified(file, oldKey, false).use { it.database.changePassword(next) }
+                try {
+                    openVerified(file, newKey, false).close()
+                } catch (cause: Exception) {
+                    throw SQLException("Rotation outcome unverified; retain both passphrases", "08007", cause)
+                }
+            } finally {
+                next.fill(0)
             }
         }
-
-        return SQLiteDatabase.openOrCreateDatabase(file, keyBytes.decodeToString(), null)
     }
 }
 
-private class AndroidSqlCipherDatabase(
-    private val database: SQLiteDatabase
+/** Borrowed for adapters such as SQLDelight. Close the owning SqlCipherDatabase after the adapter. */
+val SqlCipherDatabase.supportDatabase: SupportSQLiteDatabase
+    get() = (this as AndroidDatabase).database
+
+private class AndroidDatabase(
+    val database: SQLiteDatabase,
+    private val bytes: ByteArray,
+    private val lease: Closeable?
 ) : SqlCipherDatabase {
+    private var closed = false
 
-    override fun execute(sql: String) {
-        database.execSQL(sql)
-    }
-
-    override fun querySingleColumn(sql: String): List<String?> {
-        val result = mutableListOf<String?>()
-        val cursor = database.rawQuery(sql, emptyArray<String>())
-        try {
-            while (cursor.moveToNext()) {
-                result += if (cursor.isNull(0)) null else cursor.getString(0)
-            }
-        } finally {
-            cursor.close()
+    override fun execute(sql: String, vararg arguments: Any?) {
+        validateSql(sql, android = true)
+        val values = arguments.bindings()
+        database.rawQuery(sql, *values).use {
+            if (it.columnCount != 0) throw SQLException("Use query for SQL that returns columns")
         }
-        return result
+        database.execSQL(sql, values)
     }
 
-    override fun rekey(newKey: ByteArray) {
-        val keyCopy = newKey.copyOf()
-        try {
-            val byteArrayChangePassword = database.javaClass.methods.firstOrNull { method ->
-                method.name == "changePassword" &&
-                    method.parameterTypes.contentEquals(arrayOf(ByteArray::class.java))
+    override fun query(sql: String, vararg arguments: Any?): List<SqlCipherRow> {
+        validateSql(sql, android = true)
+        return database.rawQuery(sql, *arguments.bindings()).use { cursor ->
+            if (cursor.columnCount == 0) throw SQLException("Query requires a result set")
+            buildList {
+                while (cursor.moveToNext()) {
+                    add(SqlCipherRow(List(cursor.columnCount) { i ->
+                        when (cursor.getType(i)) {
+                            Cursor.FIELD_TYPE_NULL -> null
+                            Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(i)
+                            Cursor.FIELD_TYPE_FLOAT -> cursor.getDouble(i)
+                            Cursor.FIELD_TYPE_BLOB -> cursor.getBlob(i)
+                            else -> cursor.getString(i)
+                        }
+                    }))
+                }
             }
-            if (byteArrayChangePassword != null) {
-                byteArrayChangePassword.invoke(database, keyCopy)
-                return
-            }
-
-            val stringChangePassword = database.javaClass.methods.firstOrNull { method ->
-                method.name == "changePassword" &&
-                    method.parameterTypes.contentEquals(arrayOf(String::class.java))
-            }
-            if (stringChangePassword != null) {
-                stringChangePassword.invoke(database, keyCopy.decodeToString())
-                return
-            }
-
-            throw UnsupportedOperationException("SQLCipher Android runtime does not expose changePassword APIs")
-        } finally {
-            keyCopy.fill(0)
         }
     }
 
+    override fun <T> transaction(block: SqlCipherDatabase.() -> T): T {
+        check(!database.inTransaction()) { "Nested transactions are not supported" }
+        database.beginTransaction()
+        return try {
+            val result = block()
+            database.setTransactionSuccessful()
+            result
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    @Synchronized
     override fun close() {
-        database.close()
+        if (closed) return
+        closed = true
+        try {
+            if (database.isOpen) database.close()
+        } finally {
+            bytes.fill(0)
+            lease?.close()
+        }
     }
 }

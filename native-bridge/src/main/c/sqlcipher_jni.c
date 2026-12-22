@@ -39,13 +39,10 @@ static void secure_zero(void *ptr, size_t len) {
 }
 
 static int apply_key_bytes(JNIEnv *env, sqlite3 *db, jbyteArray jkey, int is_rekey) {
-    if (jkey == NULL) {
-        return SQLITE_OK;
-    }
-
-    jsize len = (*env)->GetArrayLength(env, jkey);
+    jsize len = jkey == NULL ? 0 : (*env)->GetArrayLength(env, jkey);
     if (len <= 0) {
-        return SQLITE_OK;
+        throw_sql_exception(env, "A nonempty passphrase is required");
+        return SQLITE_MISUSE;
     }
 
     jbyte *bytes = (*env)->GetByteArrayElements(env, jkey, NULL);
@@ -68,10 +65,10 @@ static int apply_key_bytes(JNIEnv *env, sqlite3 *db, jbyteArray jkey, int is_rek
     return rc;
 }
 
-JNIEXPORT jlong JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_NativeBridge_open(
+JNIEXPORT jlong JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_NativeBridge_openUtf8(
     JNIEnv *env,
     jclass clazz,
-    jstring jpath
+    jbyteArray jpath
 ) {
     (void)clazz;
     if (jpath == NULL) {
@@ -79,15 +76,22 @@ JNIEXPORT jlong JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_Nati
         return 0;
     }
 
-    const char *path = (*env)->GetStringUTFChars(env, jpath, NULL);
+    jsize length = (*env)->GetArrayLength(env, jpath);
+    jbyte *path = (*env)->GetByteArrayElements(env, jpath, NULL);
+    if (!path) return 0;
+    if (length < 2 || path[length - 1] != 0 || memchr(path, 0, length - 1)) {
+        (*env)->ReleaseByteArrayElements(env, jpath, path, JNI_ABORT);
+        throw_sql_exception(env, "Invalid database path");
+        return 0;
+    }
     sqlite3 *db = NULL;
     int rc = sqlite3_open_v2(
-        path,
+        (const char *)path,
         &db,
-        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
         NULL
     );
-    (*env)->ReleaseStringUTFChars(env, jpath, path);
+    (*env)->ReleaseByteArrayElements(env, jpath, path, JNI_ABORT);
 
     if (rc != SQLITE_OK) {
         const char *msg = db != NULL ? sqlite3_errmsg(db) : "sqlite3_open_v2 failed";
@@ -99,34 +103,6 @@ JNIEXPORT jlong JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_Nati
     }
 
     return (jlong)(intptr_t)db;
-}
-
-JNIEXPORT jint JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_NativeBridge_key(
-    JNIEnv *env,
-    jclass clazz,
-    jlong handle,
-    jstring jkey
-) {
-    (void)clazz;
-    sqlite3 *db = as_db(handle);
-    if (db == NULL) {
-        throw_sql_exception(env, "Native DB handle is null");
-        return SQLITE_MISUSE;
-    }
-
-    if (jkey == NULL) {
-        return SQLITE_OK;
-    }
-
-    const char *key = (*env)->GetStringUTFChars(env, jkey, NULL);
-    int rc = sqlite3_key(db, key, (int)strlen(key));
-    (*env)->ReleaseStringUTFChars(env, jkey, key);
-
-    if (rc != SQLITE_OK) {
-        throw_sql_exception(env, sqlite3_errmsg(db));
-    }
-
-    return rc;
 }
 
 JNIEXPORT jint JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_NativeBridge_keyBytes(
@@ -188,19 +164,16 @@ JNIEXPORT jint JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_Nativ
         return SQLITE_MISUSE;
     }
 
-    const char *sql = (*env)->GetStringUTFChars(env, jsql, NULL);
-    char *err = NULL;
-    int rc = sqlite3_exec(db, sql, NULL, NULL, &err);
-    (*env)->ReleaseStringUTFChars(env, jsql, sql);
-
-    if (rc != SQLITE_OK) {
-        const char *msg = err != NULL ? err : sqlite3_errmsg(db);
-        throw_sql_exception(env, msg);
-        if (err != NULL) {
-            sqlite3_free(err);
-        }
+    const jchar *sql = (*env)->GetStringChars(env, jsql, NULL);
+    if (!sql) return SQLITE_NOMEM;
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare16_v2(db, sql, (*env)->GetStringLength(env, jsql) * 2, &stmt, NULL);
+    (*env)->ReleaseStringChars(env, jsql, sql);
+    if (rc == SQLITE_OK && stmt) {
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {}
+        rc = sqlite3_finalize(stmt);
     }
-
+    if (rc != SQLITE_OK) throw_db_error(env, db);
     return rc;
 }
 
@@ -217,13 +190,25 @@ JNIEXPORT jlong JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_Nati
         return 0;
     }
 
-    const char *sql = (*env)->GetStringUTFChars(env, jsql, NULL);
+    const jchar *sql = (*env)->GetStringChars(env, jsql, NULL);
+    if (!sql) return 0;
+    const jchar *end = sql + (*env)->GetStringLength(env, jsql);
+    const void *tail = NULL;
     sqlite3_stmt *stmt = NULL;
-    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
-    (*env)->ReleaseStringUTFChars(env, jsql, sql);
-
+    int rc = sqlite3_prepare16_v2(db, sql, (int)((end - sql) * 2), &stmt, &tail);
+    const jchar *rest = (const jchar *)tail;
+    if (rc == SQLITE_OK && rest) {
+        while (rest < end && (*rest == ' ' || *rest == '\r' || *rest == '\n' || *rest == '\t')) rest++;
+    }
+    int single = stmt && rest == end;
+    (*env)->ReleaseStringChars(env, jsql, sql);
     if (rc != SQLITE_OK) {
         throw_sql_exception(env, sqlite3_errmsg(db));
+        return 0;
+    }
+    if (!single) {
+        sqlite3_finalize(stmt);
+        throw_sql_exception(env, "Exactly one SQL statement is required");
         return 0;
     }
 
@@ -245,6 +230,7 @@ JNIEXPORT jint JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_Nativ
     int rc = sqlite3_step(stmt);
     if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
         throw_sql_exception(env, sqlite3_errmsg(sqlite3_db_handle(stmt)));
+        sqlite3_reset(stmt);
     }
     return rc;
 }
@@ -354,9 +340,10 @@ JNIEXPORT jint JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_Nativ
         return rc_null;
     }
 
-    const char *value = (*env)->GetStringUTFChars(env, jvalue, NULL);
-    int rc = sqlite3_bind_text(stmt, parameterIndex, value, -1, SQLITE_TRANSIENT);
-    (*env)->ReleaseStringUTFChars(env, jvalue, value);
+    const jchar *value = (*env)->GetStringChars(env, jvalue, NULL);
+    if (!value) return SQLITE_NOMEM;
+    int rc = sqlite3_bind_text16(stmt, parameterIndex, value, (*env)->GetStringLength(env, jvalue) * 2, SQLITE_TRANSIENT);
+    (*env)->ReleaseStringChars(env, jvalue, value);
 
     if (rc != SQLITE_OK) {
         throw_db_error(env, sqlite3_db_handle(stmt));
@@ -388,6 +375,7 @@ JNIEXPORT jint JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_Nativ
 
     jsize len = (*env)->GetArrayLength(env, jvalue);
     jbyte *bytes = (*env)->GetByteArrayElements(env, jvalue, NULL);
+    if (!bytes) return SQLITE_NOMEM;
     int rc = sqlite3_bind_blob(stmt, parameterIndex, bytes, (int)len, SQLITE_TRANSIENT);
     (*env)->ReleaseByteArrayElements(env, jvalue, bytes, JNI_ABORT);
 
@@ -477,6 +465,38 @@ JNIEXPORT jint JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_Nativ
     return sqlite3_column_count(stmt);
 }
 
+JNIEXPORT jint JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_NativeBridge_parameterCount(
+    JNIEnv *env, jclass clazz, jlong handle) {
+    return sqlite3_bind_parameter_count(as_stmt(handle));
+}
+
+JNIEXPORT jboolean JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_NativeBridge_autoCommit(
+    JNIEnv *env, jclass clazz, jlong handle) {
+    return sqlite3_get_autocommit(as_db(handle)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_NativeBridge_totalChanges(
+    JNIEnv *env, jclass clazz, jlong handle) {
+    return sqlite3_total_changes64(as_db(handle));
+}
+
+JNIEXPORT jlong JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_NativeBridge_columnLong(
+    JNIEnv *env, jclass clazz, jlong handle, jint index) {
+    return sqlite3_column_int64(as_stmt(handle), index);
+}
+
+JNIEXPORT jdouble JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_NativeBridge_columnDouble(
+    JNIEnv *env, jclass clazz, jlong handle, jint index) {
+    return sqlite3_column_double(as_stmt(handle), index);
+}
+
+static jstring metadata_string(JNIEnv *env, const jchar *text) {
+    if (!text) return NULL;
+    jsize len = 0;
+    while (text[len]) len++;
+    return (*env)->NewString(env, text, len);
+}
+
 JNIEXPORT jstring JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_NativeBridge_columnName(
     JNIEnv *env,
     jclass clazz,
@@ -490,11 +510,7 @@ JNIEXPORT jstring JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_Na
         return NULL;
     }
 
-    const char *name = sqlite3_column_name(stmt, columnIndex);
-    if (name == NULL) {
-        return NULL;
-    }
-    return (*env)->NewStringUTF(env, name);
+    return metadata_string(env, sqlite3_column_name16(stmt, columnIndex));
 }
 
 JNIEXPORT jstring JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_NativeBridge_columnDeclType(
@@ -510,11 +526,7 @@ JNIEXPORT jstring JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_Na
         return NULL;
     }
 
-    const char *type_name = sqlite3_column_decltype(stmt, columnIndex);
-    if (type_name == NULL) {
-        return NULL;
-    }
-    return (*env)->NewStringUTF(env, type_name);
+    return metadata_string(env, sqlite3_column_decltype16(stmt, columnIndex));
 }
 
 JNIEXPORT jint JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_NativeBridge_columnType(
@@ -545,11 +557,11 @@ JNIEXPORT jstring JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_Na
         return NULL;
     }
 
-    const unsigned char *text = sqlite3_column_text(stmt, columnIndex);
+    const jchar *text = sqlite3_column_text16(stmt, columnIndex);
     if (text == NULL) {
         return NULL;
     }
-    return (*env)->NewStringUTF(env, (const char *)text);
+    return (*env)->NewString(env, text, sqlite3_column_bytes16(stmt, columnIndex) / 2);
 }
 
 JNIEXPORT jbyteArray JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_NativeBridge_columnBlob(
@@ -571,6 +583,7 @@ JNIEXPORT jbyteArray JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc
 
     const void *blob = sqlite3_column_blob(stmt, columnIndex);
     int len = sqlite3_column_bytes(stmt, columnIndex);
+    if (len == 0) return (*env)->NewByteArray(env, 0);
     if (blob == NULL || len < 0) {
         return NULL;
     }
@@ -595,5 +608,7 @@ JNIEXPORT jint JNICALL Java_io_github_s0d3s_sqlcipher_1multiplatform_1jdbc_Nativ
     if (stmt == NULL) {
         return SQLITE_OK;
     }
-    return sqlite3_finalize(stmt);
+    int rc = sqlite3_finalize(stmt);
+    if (rc != SQLITE_OK) throw_sql_exception(env, sqlite3_errstr(rc));
+    return rc;
 }

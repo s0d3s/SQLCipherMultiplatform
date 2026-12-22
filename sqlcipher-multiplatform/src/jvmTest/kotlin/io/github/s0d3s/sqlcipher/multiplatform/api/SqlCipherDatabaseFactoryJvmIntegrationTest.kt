@@ -37,27 +37,45 @@ class SqlCipherDatabaseFactoryJvmIntegrationTest {
         val initialKey = "initial-secret"
         val newKey = "rotated-secret"
 
-        val db = SqlCipherDatabaseFactory.open(dbPath.toString(), initialKey)
-        db.execute("CREATE TABLE IF NOT EXISTS t(v TEXT)")
-        db.execute("DELETE FROM t")
-        db.execute("INSERT INTO t(v) VALUES ('one'), ('two')")
-        assertEquals(listOf("one", "two"), db.querySingleColumn("SELECT v FROM t ORDER BY v"))
-        db.rekey(newKey)
-        db.close()
-
-        assertFails("Opening with old key should fail after rekey") {
-            val oldKeyDb = SqlCipherDatabaseFactory.open(dbPath.toString(), initialKey)
-            try {
-                oldKeyDb.querySingleColumn("SELECT v FROM t")
-            } finally {
-                oldKeyDb.close()
+        val path = dbPath.toString()
+        assertFails { SqlCipherDatabaseFactory.rekey(path, initialKey, newKey) }
+        assertFails { SqlCipherDatabaseFactory.create(path, byteArrayOf()) }
+        assertTrue(java.nio.file.Files.notExists(dbPath))
+        SqlCipherDatabaseFactory.create(path, initialKey).use { db ->
+            assertFails { SqlCipherDatabaseFactory.create(path, newKey) }
+            assertFails { SqlCipherDatabaseFactory.rekey(path, initialKey, newKey) }
+            db.execute("CREATE TABLE t(v TEXT)")
+            db.transaction {
+                execute("WITH source(v) AS (VALUES(?)) INSERT INTO t SELECT v FROM source", "one")
+                execute("INSERT INTO t(v) VALUES (?)", "two")
             }
+            assertFails {
+                db.transaction {
+                    execute("DELETE FROM t")
+                    error("rollback")
+                }
+            }
+            assertEquals(2L, db.query("SELECT count(*) FROM t").single().long(0))
         }
+        SqlCipherDatabaseFactory.rekey(path, initialKey, newKey)
+        assertFails("Opening with old key should fail after rekey") { SqlCipherDatabaseFactory.open(path, initialKey) }
 
         val reopened = SqlCipherDatabaseFactory.open(dbPath.toString(), newKey)
         assertEquals(listOf("one", "two"), reopened.querySingleColumn("SELECT v FROM t ORDER BY v"))
         reopened.close()
 
         assertTrue(java.nio.file.Files.exists(dbPath), "Database file should exist after lifecycle operations")
+    }
+
+    @Test
+    fun rejectNonEncryptedOrDamagedFilesWithoutReplacingThem() {
+        val directory = createTempDirectory()
+        createdPaths.add(directory)
+        val path = directory.resolve("invalid.db")
+        for (bytes in listOf("SQLite format 3\u0000".encodeToByteArray(), ByteArray(4096) { 42 })) {
+            java.nio.file.Files.write(path, bytes)
+            assertFails { SqlCipherDatabaseFactory.open(path.toString(), "passphrase") }
+            assertTrue(java.nio.file.Files.readAllBytes(path).contentEquals(bytes))
+        }
     }
 }

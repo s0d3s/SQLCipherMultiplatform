@@ -8,10 +8,7 @@ import java.sql.SQLException
 fun main() {
     printRuntimeTargetInfo()
 
-    val dbFile = File("sample-kmp-basic-encrypted.db").absoluteFile
-    if (dbFile.exists()) {
-        dbFile.delete()
-    }
+    val dbFile = kotlin.io.path.createTempDirectory("sqlcipher-basic").resolve("sample.db").toFile()
 
     val key = "kmp-basic-secret-v1".encodeToByteArray()
 
@@ -33,6 +30,9 @@ fun main() {
         println("KMP basic sample verification passed")
     } finally {
         key.fill(0)
+        java.nio.file.Files.deleteIfExists(dbFile.toPath())
+        java.nio.file.Files.deleteIfExists(File("${dbFile.path}.sqlcipher-lock").toPath())
+        java.nio.file.Files.delete(dbFile.parentFile.toPath())
     }
 }
 
@@ -48,7 +48,7 @@ private inline fun runCheck(name: String, block: () -> Unit) {
 }
 
 private fun runCrudFlow(path: String, key: ByteArray) {
-    val db = SqlCipherDatabaseFactory.open(path, key)
+    val db = SqlCipherDatabaseFactory.create(path, key)
     try {
         println("[CRUD] Creating schema")
         db.execute("DROP TABLE IF EXISTS logs")

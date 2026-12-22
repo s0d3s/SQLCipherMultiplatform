@@ -1,7 +1,10 @@
 plugins {
     kotlin("multiplatform")
+    id("com.android.library")
     id("app.cash.sqldelight")
 }
+
+val sqlDelightVersion: String by project
 
 val useLocalDependencies = providers.gradleProperty("sqlcipher.useLocal")
     .orElse(providers.gradleProperty("sqlcipher.useLocalJdbcPlatforms"))
@@ -14,6 +17,9 @@ val sqlcipherMultiplatformVersion = providers.gradleProperty("sqlcipher.version"
     .orElse("latest.release")
 
 kotlin {
+    androidTarget {
+        compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
     jvm {
         compilerOptions {
             jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
@@ -21,6 +27,13 @@ kotlin {
     }
 
     sourceSets {
+        val androidInstrumentedTest by getting {
+            dependencies {
+                implementation("androidx.test:runner:1.7.0")
+                implementation("androidx.test.ext:junit:1.3.0")
+                implementation("app.cash.sqldelight:android-driver:$sqlDelightVersion")
+            }
+        }
         val commonMain by getting {
             dependencies {
                 if (useLocalDependencies) {
@@ -28,8 +41,23 @@ kotlin {
                 } else {
                     implementation("io.github.s0d3s:sqlcipher-multiplatform:${sqlcipherMultiplatformVersion.get()}")
                 }
-                implementation("app.cash.sqldelight:runtime:2.0.2")
+                implementation("app.cash.sqldelight:runtime:$sqlDelightVersion")
             }
+        }
+
+        android {
+            namespace = "io.github.s0d3s.sqlcipher.sample"
+            compileSdk = 36
+            defaultConfig {
+                minSdk = 24
+                testApplicationId = "io.github.s0d3s.sqlcipher.sample.test"
+                testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+            }
+            compileOptions {
+                sourceCompatibility = JavaVersion.VERSION_17
+                targetCompatibility = JavaVersion.VERSION_17
+            }
+            sourceSets["androidTest"].assets.srcDir(layout.buildDirectory.dir("fixture"))
         }
 
         val jvmMain by getting {
@@ -39,7 +67,7 @@ kotlin {
                 } else {
                     implementation("io.github.s0d3s:sqlcipher-multiplatform-jdbc-core:${sqlcipherMultiplatformVersion.get()}")
                 }
-                implementation("app.cash.sqldelight:sqlite-driver:2.0.2")
+                implementation("app.cash.sqldelight:sqlite-driver:$sqlDelightVersion")
             }
         }
     }
@@ -62,10 +90,12 @@ tasks.register<JavaExec>("runJvmSample") {
 
     mainClass.set("io.github.s0d3s.sqlcipher.multiplatform.samplesqldelight.MainKt")
     classpath(files(tasks.named("jvmJar"), jvmMainCompilation.runtimeDependencyFiles))
+    args(layout.buildDirectory.file("fixture/jvm.db").get().asFile.absolutePath)
+    providers.gradleProperty("androidFixture").orNull?.let { args(it) }
 }
 
 tasks.register("verifySample") {
     group = "verification"
-    description = "Runs KMP SQLDelight sample end-to-end checks (CRUD + encrypted-at-rest + wrong-key rejection)"
-    dependsOn("runJvmSample")
+    description = "Verifies SQLDelight migrations and runs the encrypted JVM sample"
+    dependsOn("verifySqlDelightMigration", "runJvmSample")
 }

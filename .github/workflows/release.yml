@@ -14,7 +14,11 @@ env:
   RELEASE_ENABLE_MACOS_ARM64: "true"
 
 jobs:
+  release-checks:
+    uses: ./.github/workflows/ci.yml
+
   resolve-release-targets:
+    needs: release-checks
     name: Resolve enabled release targets
     runs-on: ubuntu-latest
     outputs:
@@ -441,6 +445,7 @@ jobs:
 
           ./gradlew \
             :samples:kmp-basic-app:verifySample \
+            :samples:kmp-room-app:verifySample \
             :samples:kmp-sqldelight-app:verifySample \
             -Psqlcipher.version=${RELEASE_VERSION} \
             -Psqlcipher.useLocalJdbcPlatforms=false \
@@ -456,6 +461,7 @@ jobs:
 
           .\gradlew.bat `
             :samples:kmp-basic-app:verifySample `
+            :samples:kmp-room-app:verifySample `
             :samples:kmp-sqldelight-app:verifySample `
             "-Psqlcipher.version=$releaseVersion" `
             "-Psqlcipher.useLocalJdbcPlatforms=false" `
